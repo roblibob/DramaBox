@@ -572,23 +572,39 @@ class VocoderWithBWE(nn.Module):
         #   model.float(): +324 MB peak VRAM, 149 ms
         # Tested: both approaches produce bit-identical output.
 
-        with torch.autocast(device_type=mel_spec.device.type, dtype=torch.float32):
-            x = self.vocoder(mel_spec.float())
-            _, _, length_low_rate = x.shape
-            output_length = length_low_rate * self.output_sampling_rate // self.input_sampling_rate
+        if mel_spec.device.type == "cuda":
+            with torch.autocast(device_type="cuda", dtype=torch.float32):
+                x = self.vocoder(mel_spec.float())
+                _, _, length_low_rate = x.shape
+                output_length = length_low_rate * self.output_sampling_rate // self.input_sampling_rate
 
-            # Pad to multiple of hop_length for exact mel frame count
-            remainder = length_low_rate % self.hop_length
-            if remainder != 0:
-                x = F.pad(x, (0, self.hop_length - remainder))
+                # Pad to multiple of hop_length for exact mel frame count
+                remainder = length_low_rate % self.hop_length
+                if remainder != 0:
+                    x = F.pad(x, (0, self.hop_length - remainder))
 
-            # Compute mel spectrogram from vocoder output: (B, C, n_mels, T_frames)
-            mel = self._compute_mel(x)
+                # Vocoder.forward expects (B, C, T, mel_bins) — transpose before calling bwe_generator
+                mel = self._compute_mel(x)
+                mel_for_bwe = mel.transpose(2, 3)  # (B, C, T_frames, mel_bins)
+                residual = self.bwe_generator(mel_for_bwe)
+                skip = self.resampler(x)
+                assert residual.shape == skip.shape, f"residual {residual.shape} != skip {skip.shape}"
 
-            # Vocoder.forward expects (B, C, T, mel_bins) — transpose before calling bwe_generator
-            mel_for_bwe = mel.transpose(2, 3)  # (B, C, T_frames, mel_bins)
-            residual = self.bwe_generator(mel_for_bwe)
-            skip = self.resampler(x)
-            assert residual.shape == skip.shape, f"residual {residual.shape} != skip {skip.shape}"
+                return torch.clamp(residual + skip, -1, 1)[..., :output_length].to(input_dtype)
 
-            return torch.clamp(residual + skip, -1, 1)[..., :output_length].to(input_dtype)
+        model_dtype = next(self.vocoder.parameters()).dtype
+        x = self.vocoder(mel_spec.to(dtype=model_dtype))
+        _, _, length_low_rate = x.shape
+        output_length = length_low_rate * self.output_sampling_rate // self.input_sampling_rate
+
+        remainder = length_low_rate % self.hop_length
+        if remainder != 0:
+            x = F.pad(x, (0, self.hop_length - remainder))
+
+        mel = self._compute_mel(x)
+        mel_for_bwe = mel.transpose(2, 3)
+        residual = self.bwe_generator(mel_for_bwe)
+        skip = self.resampler(x)
+        assert residual.shape == skip.shape, f"residual {residual.shape} != skip {skip.shape}"
+
+        return torch.clamp(residual + skip, -1, 1)[..., :output_length].to(input_dtype)

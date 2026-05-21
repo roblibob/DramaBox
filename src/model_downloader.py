@@ -3,7 +3,7 @@
 Download Dramabox models from HuggingFace.
 
 Models are cached locally after first download.
-Gemma text encoder is fetched separately from Google's repo.
+Gemma is fetched from the backend-matched Hugging Face repo.
 """
 import logging
 import os
@@ -14,7 +14,9 @@ from huggingface_hub import hf_hub_download, snapshot_download
 logger = logging.getLogger(__name__)
 
 DRAMABOX_REPO = "ResembleAI/Dramabox"
-GEMMA_REPO = "unsloth/gemma-3-12b-it-bnb-4bit"
+QUANTIZED_GEMMA_REPO = "unsloth/gemma-3-12b-it-bnb-4bit"
+FULL_PRECISION_GEMMA_REPO = "unsloth/gemma-3-12b-it"
+MLX_GEMMA_REPO = "mlx-community/gemma-3-12b-it-qat-4bit"
 
 # Default cache directory
 DEFAULT_CACHE = os.path.join(os.environ.get("HF_HOME", os.path.expanduser("~")), ".cache", "dramabox")
@@ -55,16 +57,37 @@ def get_model_path(name: str, cache_dir: str = None) -> str:
     return local_path
 
 
-def get_gemma_path(cache_dir: str = None) -> str:
-    """Download Gemma 3 12B IT (pre-quantized bnb-4bit via unsloth) and return
-    the snapshot directory. Using the pre-quantized variant skips runtime
-    bitsandbytes quantization and ~halves the Gemma load time.
-    """
+def resolve_gemma_repo(
+    quantized: bool = True,
+    repo_id: str | None = None,
+    gemma_backend: str = "auto",
+) -> str:
+    if repo_id:
+        return repo_id
+    backend = os.environ.get("DRAMABOX_GEMMA_BACKEND", gemma_backend).lower()
+    if backend not in {"auto", "torch", "mlx"}:
+        raise ValueError(f"Unsupported Gemma backend '{backend}'. Choose from: auto, torch, mlx.")
+    if backend == "mlx":
+        return MLX_GEMMA_REPO
+    if os.environ.get("DRAMABOX_GEMMA_REPO"):
+        return os.environ["DRAMABOX_GEMMA_REPO"]
+    return QUANTIZED_GEMMA_REPO if quantized else FULL_PRECISION_GEMMA_REPO
+
+
+def get_gemma_path(
+    cache_dir: str = None,
+    *,
+    quantized: bool = True,
+    repo_id: str | None = None,
+    gemma_backend: str = "auto",
+) -> str:
+    """Download Gemma 3 12B IT and return the snapshot directory."""
     cache_dir = cache_dir or DEFAULT_CACHE
-    logger.info(f"Fetching Gemma from {GEMMA_REPO}...")
+    gemma_repo = resolve_gemma_repo(quantized=quantized, repo_id=repo_id, gemma_backend=gemma_backend)
+    logger.info(f"Fetching Gemma from {gemma_repo}...")
 
     local_dir = snapshot_download(
-        repo_id=GEMMA_REPO,
+        repo_id=gemma_repo,
         cache_dir=cache_dir,
         token=os.environ.get("HF_TOKEN"),
     )
@@ -72,7 +95,13 @@ def get_gemma_path(cache_dir: str = None) -> str:
     return local_dir
 
 
-def get_all_paths(cache_dir: str = None) -> dict:
+def get_all_paths(
+    cache_dir: str = None,
+    *,
+    quantized_gemma: bool = True,
+    gemma_repo: str | None = None,
+    gemma_backend: str = "auto",
+) -> dict:
     """Download all required models and return paths dict.
 
     Returns:
@@ -80,7 +109,7 @@ def get_all_paths(cache_dir: str = None) -> dict:
             'transformer': '/path/to/transformer.safetensors',
             'audio_components': '/path/to/audio-components.safetensors',
             'silence_latent': '/path/to/silence_latent_frame.pt',
-            'gemma_root': '/path/to/unsloth/gemma-3-12b-it-bnb-4bit/',
+            'gemma_root': '/path/to/gemma/',
         }
     """
     cache_dir = cache_dir or DEFAULT_CACHE
@@ -89,7 +118,12 @@ def get_all_paths(cache_dir: str = None) -> dict:
     for name in MODEL_FILES:
         paths[name] = get_model_path(name, cache_dir)
 
-    paths["gemma_root"] = get_gemma_path(cache_dir)
+    paths["gemma_root"] = get_gemma_path(
+        cache_dir,
+        quantized=quantized_gemma,
+        repo_id=gemma_repo,
+        gemma_backend=gemma_backend,
+    )
     return paths
 
 

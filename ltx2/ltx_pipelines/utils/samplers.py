@@ -17,6 +17,11 @@ from ltx_pipelines.utils.types import Denoiser, LatentState
 logger = logging.getLogger(__name__)
 
 
+def _ensure_finite(name: str, tensor: torch.Tensor | None, step_idx: int) -> None:
+    if isinstance(tensor, torch.Tensor) and not torch.isfinite(tensor).all():
+        raise RuntimeError(f"{name} became non-finite at step {step_idx}.")
+
+
 def _step_state(
     state: LatentState | None,
     denoised: torch.Tensor | None,
@@ -38,6 +43,8 @@ def euler_denoising_loop(
     stepper: DiffusionStepProtocol,
     transformer: X0Model,
     denoiser: Denoiser,
+    progress_callback: Callable[[int, int], None] | None = None,
+    show_progress: bool = True,
 ) -> tuple[LatentState | None, LatentState | None]:
     """
     Perform the joint audio-video denoising loop over a diffusion schedule.
@@ -65,11 +72,22 @@ def euler_denoising_loop(
     tuple[LatentState | None, LatentState | None]
         Final ``(video_state, audio_state)`` after the denoising loop.
     """
-    for step_idx, _ in enumerate(tqdm(sigmas[:-1])):
+    total_steps = len(sigmas) - 1
+    if progress_callback is not None:
+        progress_callback(0, total_steps)
+    for step_idx, _ in enumerate(tqdm(sigmas[:-1], disable=not show_progress)):
         denoised_video, denoised_audio = denoiser(transformer, video_state, audio_state, sigmas, step_idx)
+        _ensure_finite("Denoised video", denoised_video, step_idx)
+        _ensure_finite("Denoised audio", denoised_audio, step_idx)
 
         video_state = _step_state(video_state, denoised_video, stepper, sigmas, step_idx)
         audio_state = _step_state(audio_state, denoised_audio, stepper, sigmas, step_idx)
+        if video_state is not None:
+            _ensure_finite("Video latent", video_state.latent, step_idx)
+        if audio_state is not None:
+            _ensure_finite("Audio latent", audio_state.latent, step_idx)
+        if progress_callback is not None:
+            progress_callback(step_idx + 1, total_steps)
 
     return (video_state, audio_state)
 

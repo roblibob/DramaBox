@@ -1,5 +1,8 @@
 import gc
+import json
+import importlib.metadata as importlib_metadata
 import logging
+import sys
 
 import torch
 
@@ -27,16 +30,393 @@ from ltx_pipelines.utils.media_io import (
 )
 
 
-def get_device() -> torch.device:
-    if torch.cuda.is_available():
+def has_mps() -> bool:
+    return bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
+
+def get_device(preferred: str | torch.device | None = None) -> torch.device:
+    if isinstance(preferred, torch.device):
+        return preferred
+
+    requested = (preferred or "auto").lower()
+    if requested == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda", torch.cuda.current_device())
+        if has_mps():
+            return torch.device("mps")
+        return torch.device("cpu")
+
+    if requested == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA was requested, but no CUDA device is available.")
         return torch.device("cuda", torch.cuda.current_device())
-    return torch.device("cpu")
+
+    if requested == "mps":
+        if not has_mps():
+            raise RuntimeError("MPS was requested, but no Apple Metal device is available.")
+        return torch.device("mps")
+
+    if requested == "cpu":
+        return torch.device("cpu")
+
+    raise ValueError(f"Unsupported device '{preferred}'. Choose from: auto, cuda, mps, cpu.")
 
 
-def cleanup_memory() -> None:
+def dtype_from_name(name: str) -> torch.dtype:
+    mapping = {
+        "fp16": torch.float16,
+        "bf16": torch.bfloat16,
+        "fp32": torch.float32,
+    }
+    try:
+        return mapping[name]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported dtype '{name}'. Choose from: auto, fp16, bf16, fp32.") from exc
+
+
+def dtype_name(dtype: torch.dtype) -> str:
+    mapping = {
+        torch.float16: "fp16",
+        torch.bfloat16: "bf16",
+        torch.float32: "fp32",
+    }
+    return mapping.get(dtype, str(dtype))
+
+
+def default_dtype_for_device(device: torch.device) -> torch.dtype:
+    if device.type == "cuda":
+        return torch.bfloat16
+    if device.type == "mps":
+        return torch.float16
+    return torch.float32
+
+
+def resolve_dtype(device: torch.device, requested: str | torch.dtype | None = None) -> torch.dtype:
+    if requested in (None, "auto"):
+        return default_dtype_for_device(device)
+
+    dtype = requested if isinstance(requested, torch.dtype) else dtype_from_name(requested)
+
+    if device.type == "mps" and dtype == torch.bfloat16:
+        raise ValueError("bfloat16 is not supported reliably on MPS. Use fp16 or fp32 instead.")
+    if device.type == "cpu" and dtype != torch.float32:
+        raise ValueError("CPU inference is only supported with fp32 in this project.")
+    return dtype
+
+
+def default_use_bnb_4bit(device: torch.device) -> bool:
+    return device.type == "cuda"
+
+
+def default_gemma_backend(device: torch.device) -> str:
+    return "mlx" if device.type == "mps" else "auto"
+
+
+def validate_bnb_4bit(device: torch.device, enabled: bool) -> None:
+    if not enabled:
+        return
+    if device.type == "mps":
+        raise RuntimeError(
+            "Apple Silicon 4-bit Gemma is currently disabled because it produces gibberish prompt conditioning. "
+            "Use --no-bnb-4bit with the full-precision Gemma checkpoint."
+        )
+    if device.type == "cpu":
+        raise RuntimeError(
+            "4-bit Gemma loading is unavailable on CPU. Use --no-bnb-4bit with a full-precision Gemma checkpoint."
+        )
+
+
+def synchronize_device(device: torch.device | str | None = None) -> None:
+    target = get_device(device) if device is not None else None
+    if target is None:
+        if torch.cuda.is_available():
+            target = get_device("cuda")
+        elif has_mps():
+            target = get_device("mps")
+        else:
+            return
+
+    if target.type == "cuda":
+        torch.cuda.synchronize(device=target)
+
+
+def clear_device_cache(device: torch.device | str | None = None) -> None:
+    target = get_device(device) if device is not None else None
+    if target is None:
+        if torch.cuda.is_available():
+            target = get_device("cuda")
+        elif has_mps():
+            target = get_device("mps")
+        else:
+            return
+
+    if target.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize(device=target)
+    elif target.type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+        torch.mps.empty_cache()
+
+
+def cleanup_memory(device: torch.device | str | None = None) -> None:
     gc.collect()
-    torch.cuda.empty_cache()
-    torch.cuda.synchronize()
+    clear_device_cache(device)
+
+
+def prepare_bitsandbytes_backend(device: torch.device) -> None:
+    if device.type == "cpu":
+        raise RuntimeError(
+            "4-bit Gemma loading is unavailable on CPU. Use --no-bnb-4bit with a full-precision Gemma checkpoint."
+        )
+
+    try:
+        import bitsandbytes  # noqa: F401
+        return
+    except ImportError as exc:
+        if device.type != "mps":
+            raise RuntimeError(
+                "bitsandbytes is required for 4-bit Gemma loading. Reinstall dependencies or use --no-bnb-4bit."
+            ) from exc
+
+    try:
+        import mps_bitsandbytes as mps_bitsandbytes
+    except ImportError as exc:
+        raise RuntimeError(
+            "Apple Silicon 4-bit Gemma loading requires mps-bitsandbytes. Install the macOS dependencies or use "
+            "--no-bnb-4bit with a full-precision Gemma checkpoint."
+        ) from exc
+
+    _patch_mps_bitsandbytes_for_transformers(mps_bitsandbytes)
+    sys.modules.setdefault("bitsandbytes", mps_bitsandbytes)
+    if not getattr(importlib_metadata, "_dramabox_bitsandbytes_alias", False):
+        original_version = importlib_metadata.version
+        bitsandbytes_version = "0.45.0"
+
+        def _version(name: str) -> str:
+            if name == "bitsandbytes":
+                return bitsandbytes_version
+            return original_version(name)
+
+        importlib_metadata.version = _version
+        importlib_metadata._dramabox_bitsandbytes_alias = True
+
+    from transformers import integrations as transformers_integrations
+    from transformers import utils as transformers_utils
+    from transformers.quantizers import quantizer_bnb_4bit
+    from transformers.utils import import_utils as transformers_import_utils
+
+    def _is_bitsandbytes_available(*_args, **_kwargs) -> bool:
+        return True
+
+    def _validate_bnb_backend_availability(*_args, **_kwargs) -> bool:
+        return True
+
+    transformers_import_utils.is_bitsandbytes_available = _is_bitsandbytes_available
+    transformers_utils.is_bitsandbytes_available = _is_bitsandbytes_available
+    transformers_utils.is_bitsandbytes_multi_backend_available = _is_bitsandbytes_available
+    quantizer_bnb_4bit.is_bitsandbytes_available = _is_bitsandbytes_available
+    transformers_integrations.validate_bnb_backend_availability = _validate_bnb_backend_availability
+
+
+_BITSANDBYTES_DTYPE_NAMES = {
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+    "float32": torch.float32,
+    "uint8": torch.uint8,
+}
+
+
+def _dtype_from_bitsandbytes_name(name: str) -> torch.dtype:
+    return _BITSANDBYTES_DTYPE_NAMES.get(name, torch.float16)
+
+
+def _decode_mps_prequantized_state(
+    quantized_stats: dict[str, torch.Tensor],
+    device: torch.device,
+) -> tuple["QuantState", torch.dtype]:
+    from mps_bitsandbytes.functional import QuantState
+
+    metadata_key = next(key for key in quantized_stats if ".quant_state.bitsandbytes__" in key)
+    metadata = json.loads(bytes(quantized_stats[metadata_key].tolist()).decode("utf-8"))
+
+    absmax_quant = quantized_stats[next(key for key in quantized_stats if key.endswith(".weight.absmax"))]
+    absmax_quant = absmax_quant.to(device=device)
+
+    nested_absmax_key = next((key for key in quantized_stats if key.endswith(".weight.nested_absmax")), None)
+    nested_quant_map_key = next((key for key in quantized_stats if key.endswith(".weight.nested_quant_map")), None)
+    if nested_absmax_key and nested_quant_map_key:
+        nested_absmax = quantized_stats[nested_absmax_key].to(device=device, dtype=torch.float32)
+        nested_quant_map = quantized_stats[nested_quant_map_key].to(device=device, dtype=torch.float32)
+        nested_blocksize = int(metadata.get("nested_blocksize", 256))
+        nested_offset = float(metadata.get("nested_offset", 0.0))
+        scales = nested_absmax.repeat_interleave(nested_blocksize)[: absmax_quant.numel()]
+        absmax = nested_quant_map[absmax_quant.long()].to(torch.float32) * scales + nested_offset
+    else:
+        absmax = absmax_quant.to(device=device, dtype=torch.float32)
+
+    quant_state = QuantState(
+        absmax=absmax,
+        shape=torch.Size(metadata["shape"]),
+        blocksize=int(metadata["blocksize"]),
+        quant_type=metadata["quant_type"],
+        dtype=_dtype_from_bitsandbytes_name(metadata.get("dtype", "float16")),
+    )
+    return quant_state, _dtype_from_bitsandbytes_name(metadata.get("dtype", "float16"))
+
+
+def _patch_mps_bitsandbytes_for_transformers(mps_bitsandbytes) -> None:
+    if getattr(mps_bitsandbytes, "_dramabox_hf_compat", False):
+        return
+
+    from mps_bitsandbytes.functional import matmul_4bit
+
+    class Params4bit(torch.nn.Parameter):
+        def __new__(
+            cls,
+            data=None,
+            requires_grad: bool = False,
+            quant_state=None,
+            blocksize: int = 64,
+            compress_statistics: bool = False,
+            quant_type: str = "nf4",
+            quant_storage: torch.dtype = torch.uint8,
+            bnb_quantized: bool = False,
+            module=None,
+            **_kwargs,
+        ):
+            if data is None:
+                data = torch.empty(0, dtype=quant_storage)
+            instance = torch.Tensor._make_subclass(cls, data, requires_grad)
+            instance.quant_state = quant_state
+            instance.blocksize = blocksize
+            instance.compress_statistics = compress_statistics
+            instance.quant_type = quant_type
+            instance.quant_storage = quant_storage
+            instance.bnb_quantized = bnb_quantized
+            instance.module = module
+            return instance
+
+        @classmethod
+        def from_prequantized(
+            cls,
+            data: torch.Tensor,
+            quantized_stats: dict[str, torch.Tensor],
+            requires_grad: bool = False,
+            device: torch.device | str | None = None,
+            module=None,
+            **kwargs,
+        ):
+            target_device = get_device(device) if device is not None else data.device
+            quant_state, original_dtype = _decode_mps_prequantized_state(quantized_stats, target_device)
+            return cls(
+                data.to(device=target_device),
+                requires_grad=requires_grad,
+                quant_state=quant_state,
+                blocksize=quant_state.blocksize,
+                compress_statistics=quant_state.state2 is not None,
+                quant_type=quant_state.quant_type,
+                quant_storage=data.dtype,
+                bnb_quantized=True,
+                module=module,
+                dtype=original_dtype,
+                **kwargs,
+            )
+
+        def to(self, *args, **kwargs):
+            tensor = torch.Tensor.to(self, *args, **kwargs)
+            quant_state = self.quant_state
+            if quant_state is not None:
+                target_device = tensor.device
+                quant_state = quant_state.to(target_device)
+            return type(self)(
+                tensor,
+                requires_grad=self.requires_grad,
+                quant_state=quant_state,
+                blocksize=getattr(self, "blocksize", 64),
+                compress_statistics=getattr(self, "compress_statistics", False),
+                quant_type=getattr(self, "quant_type", "nf4"),
+                quant_storage=getattr(self, "quant_storage", tensor.dtype),
+                bnb_quantized=getattr(self, "bnb_quantized", True),
+                module=getattr(self, "module", None),
+            )
+
+        def detach(self):
+            return type(self)(
+                torch.Tensor.detach(self),
+                requires_grad=False,
+                quant_state=getattr(self, "quant_state", None),
+                blocksize=getattr(self, "blocksize", 64),
+                compress_statistics=getattr(self, "compress_statistics", False),
+                quant_type=getattr(self, "quant_type", "nf4"),
+                quant_storage=getattr(self, "quant_storage", self.dtype),
+                bnb_quantized=getattr(self, "bnb_quantized", True),
+                module=getattr(self, "module", None),
+            )
+
+    class Linear4bit(torch.nn.Module):
+        def __init__(
+            self,
+            in_features: int,
+            out_features: int,
+            bias: bool = True,
+            compute_dtype: torch.dtype = torch.float16,
+            compress_statistics: bool = False,
+            quant_type: str = "nf4",
+            device=None,
+            quant_storage: torch.dtype = torch.uint8,
+            **_kwargs,
+        ):
+            super().__init__()
+            self.in_features = in_features
+            self.out_features = out_features
+            self.compute_dtype = compute_dtype
+            self.compress_statistics = compress_statistics
+            self.quant_type = quant_type
+            self.blocksize = 64
+            self.quant_storage = quant_storage
+            self.weight = Params4bit(
+                torch.empty(0, dtype=quant_storage, device=device),
+                requires_grad=False,
+                quant_state=None,
+                blocksize=self.blocksize,
+                compress_statistics=compress_statistics,
+                quant_type=quant_type,
+                quant_storage=quant_storage,
+                bnb_quantized=True,
+                module=self,
+            )
+            if bias:
+                self.bias = torch.nn.Parameter(torch.zeros(out_features, dtype=compute_dtype, device=device))
+            else:
+                self.register_parameter("bias", None)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if getattr(self.weight, "quant_state", None) is None:
+                raise RuntimeError("Weight not quantized. Expected a pre-quantized 4-bit checkpoint.")
+            return matmul_4bit(
+                x,
+                self.weight.data,
+                self.weight.quant_state,
+                self.bias,
+                compute_dtype=self.compute_dtype,
+            )
+
+        def _apply(self, fn):
+            super()._apply(fn)
+            if getattr(self.weight, "quant_state", None) is not None:
+                self.weight.quant_state = self.weight.quant_state.to(self.weight.device)
+            return self
+
+    mps_bitsandbytes.nn.Linear4bit = Linear4bit
+    mps_bitsandbytes.nn.Params4bit = Params4bit
+    mps_bitsandbytes._dramabox_hf_compat = True
+
+
+def create_generator(device: torch.device, seed: int) -> torch.Generator | None:
+    try:
+        return torch.Generator(device=device).manual_seed(seed)
+    except RuntimeError:
+        logging.warning("Device-specific RNG is unavailable on %s; falling back to the global PyTorch seed.", device)
+        torch.manual_seed(seed)
+        return None
 
 
 def _conform_latent_length(latent: torch.Tensor, expected_frames_count: int) -> torch.Tensor:

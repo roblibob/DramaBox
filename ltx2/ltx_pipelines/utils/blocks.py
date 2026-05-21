@@ -57,7 +57,10 @@ from ltx_core.text_encoders.gemma import (
     GEMMA_MODEL_OPS,
     EmbeddingsProcessorConfigurator,
     GemmaTextEncoderConfigurator,
+    load_mlx_gemma_text_encoder,
+    load_torch_gemma_text_encoder,
     module_ops_from_gemma_root,
+    resolve_gemma_backend,
 )
 from ltx_core.text_encoders.gemma.embeddings_processor import EmbeddingsProcessorOutput
 from ltx_core.tools import AudioLatentTools, LatentTools, VideoLatentTools
@@ -65,9 +68,12 @@ from ltx_core.types import Audio, AudioLatentShape, LatentState, VideoLatentShap
 from ltx_core.utils import find_matching_file
 from ltx_pipelines.utils.gpu_model import gpu_model
 from ltx_pipelines.utils.helpers import (
+    clear_device_cache,
     cleanup_memory,
     create_noised_state,
     generate_enhanced_prompt,
+    prepare_bitsandbytes_backend,
+    synchronize_device,
 )
 from ltx_pipelines.utils.samplers import euler_denoising_loop
 from ltx_pipelines.utils.types import Denoiser, ModalitySpec
@@ -107,7 +113,7 @@ def _streaming_model(
         # returned to the OS.  Without this, sequential streaming models
         # (e.g. text encoder then transformer) exhaust host memory because the
         # CachingHostAllocator keeps freed blocks cached indefinitely.
-        torch.cuda.synchronize(device=target_device)
+        synchronize_device(target_device)
         try:
             if hasattr(torch._C, "_host_emptyCache"):
                 torch._C._host_emptyCache()
@@ -326,6 +332,7 @@ class PromptEncoder:
         registry: Registry | None = None,
         warm: bool = False,
         use_bnb_4bit: bool = False,
+        gemma_backend: str = "auto",
         audio_only: bool = False,
     ) -> None:
         self._dtype = dtype
@@ -333,19 +340,36 @@ class PromptEncoder:
         self._warm = warm
         self._use_bnb_4bit = use_bnb_4bit
         self._audio_only = audio_only
-
-        module_ops = module_ops_from_gemma_root(gemma_root)
-        model_folder = find_matching_file(gemma_root, "model*.safetensors").parent
-        weight_paths = [str(p) for p in model_folder.rglob("*.safetensors")]
-
         self._gemma_root = gemma_root
-        self._text_encoder_builder = Builder(
-            model_path=tuple(weight_paths),
-            model_class_configurator=GemmaTextEncoderConfigurator,
-            model_sd_ops=GEMMA_LLM_KEY_OPS,
-            module_ops=(GEMMA_MODEL_OPS, *module_ops),
-            registry=registry or DummyRegistry(),
-        )
+        self._gemma_backend = resolve_gemma_backend(gemma_root, requested=gemma_backend)
+        self._text_encoder_device = device
+        self._text_encoder_dtype = dtype
+        self._embeddings_processor_device = device
+        self._embeddings_processor_dtype = dtype
+        if self._gemma_backend == "mlx":
+            if self._device.type != "mps":
+                raise RuntimeError("The MLX Gemma backend is only supported on Apple Silicon with --device mps/auto.")
+            if self._use_bnb_4bit:
+                raise RuntimeError("The MLX Gemma backend is separate from bitsandbytes; use --no-bnb-4bit.")
+            self._text_encoder_device = torch.device("cpu")
+            self._text_encoder_dtype = torch.float32
+            self._embeddings_processor_device = self._device
+            self._embeddings_processor_dtype = torch.float32
+            logger.info("Using MLX Gemma text encoder with MPS fp32 embeddings processor on Apple Silicon.")
+        elif self._device.type == "mps":
+            self._embeddings_processor_device = self._device
+            self._embeddings_processor_dtype = torch.float32
+            if self._use_bnb_4bit:
+                logger.info(
+                    "Using MPS 4-bit Gemma text encoder with MPS fp32 embeddings processor on Apple Silicon."
+                )
+            else:
+                self._text_encoder_device = torch.device("cpu")
+                self._text_encoder_dtype = torch.bfloat16
+                logger.info(
+                    "Using CPU Gemma text encoder with MPS fp32 embeddings processor on Apple Silicon."
+                )
+
         self._embeddings_processor_builder = Builder(
             model_path=checkpoint_path,
             model_class_configurator=EmbeddingsProcessorConfigurator,
@@ -357,82 +381,78 @@ class PromptEncoder:
         self._warm_text_encoder = None
         self._warm_embeddings_processor = None
         if warm:
-            if use_bnb_4bit:
+            if self._gemma_backend == "mlx":
+                self._warm_text_encoder = self._load_mlx_encoder(gemma_root)
+            elif use_bnb_4bit:
                 self._warm_text_encoder = self._load_bnb_4bit_encoder(gemma_root)
             else:
-                self._warm_text_encoder = self._text_encoder_builder.build(
-                    device=self._device, dtype=self._dtype
-                ).eval()
-            built_ep = self._embeddings_processor_builder.build(
-                device=self._device, dtype=self._dtype
-            )
+                self._warm_text_encoder = self._load_torch_encoder(gemma_root)
+            self._warm_embeddings_processor = self._build_embeddings_processor().eval()
 
-            # Audio-only mode: delete video components BEFORE .to(device).
-            # This both frees ~4.8GB VRAM at load time and lets us strip
-            # text_embedding_projection.video_aggregate_embed.* from the
-            # checkpoint on disk (otherwise those tensors stay on the meta
-            # device and .to(device) errors with "cannot copy out of meta").
-            if audio_only:
-                import logging as _log
-                ep = built_ep
-                freed = 0
+    def _build_embeddings_processor(self) -> torch.nn.Module:
+        built_ep = self._embeddings_processor_builder.build(
+            device=self._embeddings_processor_device, dtype=self._embeddings_processor_dtype
+        )
 
-                # 1. Replace video_connector with None and patch create_embeddings
-                if ep.video_connector is not None:
-                    try:
-                        freed += sum(p.numel() * p.element_size() for p in ep.video_connector.parameters() if not p.is_meta)
-                    except Exception:
-                        pass
-                    del ep.video_connector
-                    ep.video_connector = None
+        if self._audio_only:
+            import logging as _log
 
-                # 2. Replace video_aggregate_embed with a dummy that returns zeros
-                fe = ep.feature_extractor
-                if hasattr(fe, 'video_aggregate_embed') and fe.video_aggregate_embed is not None:
-                    try:
-                        freed += sum(p.numel() * p.element_size() for p in fe.video_aggregate_embed.parameters() if not p.is_meta)
-                    except Exception:
-                        pass
-                    out_features = fe.video_aggregate_embed.out_features
-                    del fe.video_aggregate_embed
-                    # Dummy that returns zeros with correct shape
-                    class _DummyVideoEmbed(torch.nn.Module):
-                        def __init__(self, out_f):
-                            super().__init__()
-                            self.out_features = out_f
-                        def forward(self, x):
-                            return torch.zeros(x.shape[0], x.shape[1], self.out_features,
-                                             device=x.device, dtype=x.dtype)
-                    fe.video_aggregate_embed = _DummyVideoEmbed(out_features)
+            ep = built_ep
+            freed = 0
 
-            # Now move the (post-strip) module onto the target device.
-            self._warm_embeddings_processor = built_ep.to(self._device).eval()
+            if ep.video_connector is not None:
+                try:
+                    freed += sum(p.numel() * p.element_size() for p in ep.video_connector.parameters() if not p.is_meta)
+                except Exception:
+                    pass
+                del ep.video_connector
+                ep.video_connector = None
 
-            if audio_only and self._warm_embeddings_processor is not None:
-                ep = self._warm_embeddings_processor
+            fe = ep.feature_extractor
+            if hasattr(fe, "video_aggregate_embed") and fe.video_aggregate_embed is not None:
+                try:
+                    freed += sum(
+                        p.numel() * p.element_size() for p in fe.video_aggregate_embed.parameters() if not p.is_meta
+                    )
+                except Exception:
+                    pass
+                out_features = fe.video_aggregate_embed.out_features
+                del fe.video_aggregate_embed
 
-                # 3. Patch create_embeddings to skip video connector
-                _orig_create = ep.create_embeddings
-                def _audio_only_create(video_features, audio_features, additive_attention_mask,
-                                      _ep=ep):
-                    # Skip video connector entirely — only run audio connector
-                    # Create binary mask from additive mask
-                    # additive_attention_mask: [B, 1, seq, seq] or [B, 1, 1, seq]
-                    m = additive_attention_mask
-                    while m.dim() > 2:
-                        m = m[:, 0]
-                    # m is now [B, seq] — binary: 0 = attend, -inf = mask
-                    binary_mask = (m >= -1.0).to(torch.int64)
+                class _DummyVideoEmbed(torch.nn.Module):
+                    def __init__(self, out_f):
+                        super().__init__()
+                        self.out_features = out_f
 
-                    audio_encoded = None
-                    if _ep.audio_connector is not None:
-                        audio_encoded, _ = _ep.audio_connector(audio_features, additive_attention_mask)
-                    return video_features, audio_encoded, binary_mask
-                ep.create_embeddings = _audio_only_create
+                    def forward(self, x):
+                        return torch.zeros(
+                            x.shape[0], x.shape[1], self.out_features, device=x.device, dtype=x.dtype
+                        )
 
-                torch.cuda.empty_cache()
-                import gc; gc.collect()
-                _log.info(f"Audio-only mode: freed video components, saved {freed/1e9:.1f}GB VRAM")
+                fe.video_aggregate_embed = _DummyVideoEmbed(out_features)
+
+        ep = built_ep.to(self._embeddings_processor_device).eval()
+
+        if self._audio_only:
+            def _audio_only_create(video_features, audio_features, additive_attention_mask, _ep=ep):
+                m = additive_attention_mask
+                while m.dim() > 2:
+                    m = m[:, 0]
+                binary_mask = (m >= -1.0).to(torch.int64)
+
+                audio_encoded = None
+                if _ep.audio_connector is not None:
+                    audio_encoded, _ = _ep.audio_connector(audio_features, additive_attention_mask)
+                return video_features, audio_encoded, binary_mask
+
+            ep.create_embeddings = _audio_only_create
+            clear_device_cache(self._device)
+            import gc
+
+            gc.collect()
+            _log.info(f"Audio-only mode: freed video components, saved {freed/1e9:.1f}GB VRAM")
+
+        return ep
 
     def _load_bnb_4bit_encoder(self, gemma_root: str):
         """Load Gemma with bitsandbytes 4-bit quantization for reduced VRAM.
@@ -445,10 +465,16 @@ class PromptEncoder:
         shape mismatches when transformers tries to quantize already-packed
         4-bit weights a second time.
         """
+        if self._device.type == "mps":
+            raise RuntimeError(
+                "Apple Silicon 4-bit Gemma is currently disabled because it produces gibberish prompt conditioning."
+            )
         import json
         import logging
         import os
-        from transformers import Gemma3ForConditionalGeneration, BitsAndBytesConfig
+
+        prepare_bitsandbytes_backend(self._device)
+        from transformers import BitsAndBytesConfig, Gemma3Config, Gemma3ForConditionalGeneration
         from ltx_core.text_encoders.gemma.tokenizer import LTXVGemmaTokenizer
         from ltx_core.text_encoders.gemma.encoders.base_encoder import GemmaTextEncoder
 
@@ -463,14 +489,19 @@ class PromptEncoder:
             except Exception:
                 pass
 
+        target_device = {"": self._device.type} if self._device.type == "mps" else str(self._device)
         from_kwargs = {
-            "device_map": str(self._device),
-            "torch_dtype": self._dtype,
+            "device_map": target_device,
+            "dtype": self._dtype,
         }
         if prequantized:
             logging.info(
                 "Loading pre-quantized Gemma (bnb-4bit) — using checkpoint's own quantization_config"
             )
+            config = Gemma3Config.from_pretrained(gemma_root, local_files_only=True)
+            if getattr(config, "quantization_config", None):
+                config.quantization_config["bnb_4bit_compute_dtype"] = str(self._dtype).replace("torch.", "")
+            from_kwargs["config"] = config
         else:
             logging.info("Loading Gemma with runtime bitsandbytes 4-bit quantization...")
             from_kwargs["quantization_config"] = BitsAndBytesConfig(
@@ -483,22 +514,83 @@ class PromptEncoder:
             str(find_matching_file(gemma_root, "tokenizer.model").parent), 1024
         )
         encoder = GemmaTextEncoder(model=hf_model, tokenizer=tokenizer, dtype=self._dtype)
-        mem_gb = torch.cuda.memory_allocated(self._device) / 1e9
-        logging.info(f"Gemma 4-bit loaded: {mem_gb:.1f}GB VRAM")
+        if self._device.type == "cuda":
+            mem_gb = torch.cuda.memory_allocated(self._device) / 1e9
+            logging.info(f"Gemma 4-bit loaded: {mem_gb:.1f}GB VRAM")
+        else:
+            logging.info("Gemma 4-bit loaded on %s", self._device.type.upper())
         return encoder
+
+    def _load_mlx_encoder(self, gemma_root: str):
+        return load_mlx_gemma_text_encoder(gemma_root)
+
+    def _load_torch_encoder(self, gemma_root: str):
+        return load_torch_gemma_text_encoder(
+            gemma_root,
+            device=self._text_encoder_device,
+            dtype=self._text_encoder_dtype,
+        )
 
     def _text_encoder_ctx(
         self,
         streaming_prefetch_count: int | None,
     ) -> AbstractContextManager:
-        if streaming_prefetch_count is not None:
-            return _streaming_model(
-                self._text_encoder_builder.build(device=torch.device("cpu"), dtype=self._dtype).eval(),
-                layers_attr="model.model.language_model.layers",
-                target_device=self._device,
-                prefetch_count=streaming_prefetch_count,
+        if self._gemma_backend == "mlx":
+            return gpu_model(self._load_mlx_encoder(self._gemma_root))
+        if self._use_bnb_4bit:
+            return gpu_model(self._load_bnb_4bit_encoder(self._gemma_root))
+        return gpu_model(self._load_torch_encoder(self._gemma_root))
+
+    def _prepare_raw_outputs(
+        self, raw_outputs: list[tuple[tuple[torch.Tensor, ...], torch.Tensor]]
+    ) -> list[tuple[tuple[torch.Tensor, ...], torch.Tensor]]:
+        target_length = max((mask.shape[1] for _hidden_states, mask in raw_outputs), default=0)
+
+        prepared: list[tuple[tuple[torch.Tensor, ...], torch.Tensor]] = []
+        for hidden_states, mask in raw_outputs:
+            pad_length = target_length - mask.shape[1]
+            if pad_length > 0:
+                hidden_states = tuple(torch.nn.functional.pad(t, (0, 0, pad_length, 0), value=0.0) for t in hidden_states)
+                mask = torch.nn.functional.pad(mask, (pad_length, 0), value=0)
+
+            if (
+                self._text_encoder_device == self._embeddings_processor_device
+                and self._text_encoder_dtype == self._embeddings_processor_dtype
+            ):
+                prepared.append((hidden_states, mask))
+                continue
+
+            prepared.append(
+                (
+                    tuple(
+                        t.to(device=self._embeddings_processor_device, dtype=self._embeddings_processor_dtype)
+                        for t in hidden_states
+                    ),
+                    mask.to(device=self._embeddings_processor_device),
+                )
             )
-        return gpu_model(self._text_encoder_builder.build(device=self._device, dtype=self._dtype).eval())
+        return prepared
+
+    def _prepare_embeddings_outputs(
+        self, outputs: list[EmbeddingsProcessorOutput]
+    ) -> list[EmbeddingsProcessorOutput]:
+        if self._embeddings_processor_device == self._device and self._embeddings_processor_dtype == self._dtype:
+            return outputs
+
+        prepared: list[EmbeddingsProcessorOutput] = []
+        for output in outputs:
+            prepared.append(
+                EmbeddingsProcessorOutput(
+                    video_encoding=output.video_encoding.to(device=self._device, dtype=self._dtype),
+                    audio_encoding=(
+                        None
+                        if output.audio_encoding is None
+                        else output.audio_encoding.to(device=self._device, dtype=self._dtype)
+                    ),
+                    attention_mask=output.attention_mask.to(device=self._device),
+                )
+            )
+        return prepared
 
     @contextmanager
     def _noop_ctx(self, model):
@@ -519,8 +611,11 @@ class PromptEncoder:
             # Warm path: reuse cached models, no load/free overhead
             text_encoder = self._warm_text_encoder
             raw_outputs = [text_encoder.encode(p) for p in prompts]
+            raw_outputs = self._prepare_raw_outputs(raw_outputs)
             embeddings_processor = self._warm_embeddings_processor
-            return [embeddings_processor.process_hidden_states(hs, mask) for hs, mask in raw_outputs]
+            return self._prepare_embeddings_outputs(
+                [embeddings_processor.process_hidden_states(hs, mask) for hs, mask in raw_outputs]
+            )
 
         # Cold path: original load-use-free behavior
         with self._text_encoder_ctx(streaming_prefetch_count) as text_encoder:
@@ -530,11 +625,14 @@ class PromptEncoder:
                     text_encoder, prompts[0], enhance_prompt_image, seed=enhance_prompt_seed
                 )
             raw_outputs = [text_encoder.encode(p) for p in prompts]
+            raw_outputs = self._prepare_raw_outputs(raw_outputs)
 
         with gpu_model(
-            self._embeddings_processor_builder.build(device=self._device, dtype=self._dtype).to(self._device).eval()
+            self._build_embeddings_processor()
         ) as embeddings_processor:
-            return [embeddings_processor.process_hidden_states(hs, mask) for hs, mask in raw_outputs]
+            return self._prepare_embeddings_outputs(
+                [embeddings_processor.process_hidden_states(hs, mask) for hs, mask in raw_outputs]
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -670,6 +768,8 @@ class AudioDecoder:
     ) -> None:
         self._dtype = dtype
         self._device = device
+        self._decode_device = device
+        self._decode_dtype = torch.float32 if self._decode_device.type == "mps" else dtype
         self._warm = warm
         self._decoder_builder = Builder(
             model_path=checkpoint_path,
@@ -685,20 +785,43 @@ class AudioDecoder:
         )
         self._warm_decoder = None
         self._warm_vocoder = None
+        if self._decode_device.type == "mps":
+            logger.info(
+                "Using %s/%s audio decode on Apple Silicon to keep decoder and vocoder warm on GPU.",
+                self._decode_device,
+                self._decode_dtype,
+            )
         if warm:
-            self._warm_decoder = self._decoder_builder.build(device=device, dtype=dtype).to(device).eval()
-            self._warm_vocoder = self._vocoder_builder.build(device=device, dtype=dtype).to(device).eval()
+            self._warm_decoder = (
+                self._decoder_builder
+                .build(device=self._decode_device, dtype=self._decode_dtype)
+                .to(self._decode_device)
+                .eval()
+            )
+            self._warm_vocoder = (
+                self._vocoder_builder
+                .build(device=self._decode_device, dtype=self._decode_dtype)
+                .to(self._decode_device)
+                .eval()
+            )
 
     def __call__(self, latent: torch.Tensor) -> Audio:
         """Decode audio *latent* through VAE decoder + vocoder, then free both."""
+        latent = latent.to(device=self._decode_device, dtype=self._decode_dtype)
         if self._warm and self._warm_decoder is not None:
             return vae_decode_audio(latent, self._warm_decoder, self._warm_vocoder)
         with (
             gpu_model(
-                self._decoder_builder.build(device=self._device, dtype=self._dtype).to(self._device).eval()
+                self._decoder_builder
+                .build(device=self._decode_device, dtype=self._decode_dtype)
+                .to(self._decode_device)
+                .eval()
             ) as decoder,
             gpu_model(
-                self._vocoder_builder.build(device=self._device, dtype=self._dtype).to(self._device).eval()
+                self._vocoder_builder
+                .build(device=self._decode_device, dtype=self._decode_dtype)
+                .to(self._decode_device)
+                .eval()
             ) as vocoder,
         ):
             return vae_decode_audio(latent, decoder, vocoder)

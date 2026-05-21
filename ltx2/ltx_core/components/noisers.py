@@ -15,7 +15,7 @@ class Noiser(Protocol):
 class GaussianNoiser(Noiser):
     """Adds Gaussian noise to a latent state, scaled by the denoise mask."""
 
-    def __init__(self, generator: torch.Generator):
+    def __init__(self, generator: torch.Generator | None):
         super().__init__()
 
         self.generator = generator

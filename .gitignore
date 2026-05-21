@@ -3,6 +3,8 @@ __pycache__/
 *.pyo
 *.egg-info/
 .cache/
+.venv/
 models/*.safetensors
+output/
 *.log
 .DS_Store

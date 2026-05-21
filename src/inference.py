@@ -44,7 +44,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 MODEL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
-GEMMA_DIR = os.environ.get("GEMMA_DIR", "gemma-3-12b-it-qat-q4_0-unquantized")
+GEMMA_DIR = os.environ.get("GEMMA_DIR")
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +72,24 @@ def detect_model_type(checkpoint_path: str) -> str:
         pass
     # Default to distilled (most common for audio-only)
     return "distilled"
+
+
+def ensure_tensor_finite(name: str, tensor: torch.Tensor) -> None:
+    if torch.isfinite(tensor).all():
+        return
+
+    flat = tensor.detach().float()
+    finite_mask = torch.isfinite(flat)
+    finite_count = int(finite_mask.sum().item())
+    total_count = flat.numel()
+    if finite_count == 0:
+        raise RuntimeError(f"{name} contains no finite values.")
+
+    finite_values = flat[finite_mask]
+    raise RuntimeError(
+        f"{name} contains non-finite values (finite={finite_count}/{total_count}, "
+        f"min={finite_values.min().item():.6f}, max={finite_values.max().item():.6f})."
+    )
 
 
 _LAUGH_VERBS = {
@@ -237,19 +255,33 @@ def parse_args():
     p.add_argument("--pad-start", type=float, default=0.0,
                    help="Prepend N seconds of silent padding, trimmed after decode (use 0 for clean starts)")
     p.add_argument("--speed", type=float, default=1.0)
-    p.add_argument("--duration-multiplier", type=float, default=1.0,
+    p.add_argument("--duration-multiplier", type=float, default=1.1,
                    help="Multiply auto-estimated duration by this factor (e.g. 1.1 for 10%% more breathing room)")
 
-    p.add_argument("--checkpoint", default=os.path.join(MODEL_DIR, "ltx-2.3-audio-only.safetensors"))
-    p.add_argument("--full-checkpoint", default=os.path.join(MODEL_DIR, "ltx-2.3-22b-distilled.safetensors"))
-    p.add_argument("--gemma-root", default=GEMMA_DIR)
-    p.add_argument("--bnb-4bit", dest="bnb_4bit", action="store_true", default=True,
+    p.add_argument("--checkpoint", default=None,
+                   help="Path to dramabox-dit-v1.safetensors. If omitted, it is downloaded automatically.")
+    p.add_argument("--full-checkpoint", default=None,
+                   help="Path to dramabox-audio-components.safetensors. If omitted, it is downloaded automatically.")
+    p.add_argument("--gemma-root", default=GEMMA_DIR,
+                   help="Path to the Gemma checkpoint directory. If omitted, a matching checkpoint is downloaded.")
+    p.add_argument("--gemma-backend", default=None, choices=["auto", "torch", "mlx"],
+                   help="Gemma runtime backend. On Apple Silicon the default is 'mlx'; otherwise the default is "
+                        "'auto'. 'torch' uses the PyTorch path, 'mlx' uses the Apple-native MLX adapter, and "
+                        "'auto' detects from the checkpoint.")
+    p.add_argument("--cache-dir", default=None,
+                   help="Override the Hugging Face cache directory used for auto-downloaded weights.")
+    p.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"],
+                   help="Execution device. 'auto' prefers CUDA, then MPS, then CPU.")
+    p.add_argument("--dtype", default="auto", choices=["auto", "fp16", "bf16", "fp32"],
+                   help="Weight dtype. 'auto' uses bf16 on CUDA, fp16 on MPS, and fp32 on CPU.")
+    p.add_argument("--bnb-4bit", dest="bnb_4bit", action="store_true",
                    help="Load Gemma text encoder via the bitsandbytes 4-bit path "
-                        "(required for the default unsloth/gemma-3-12b-it-bnb-4bit "
-                        "pre-quantized weights). Default: on.")
+                        "(used for the torch unsloth/gemma-3-12b-it-bnb-4bit "
+                        "pre-quantized weights).")
     p.add_argument("--no-bnb-4bit", dest="bnb_4bit", action="store_false",
                    help="Disable the bitsandbytes path (use only if --gemma-root "
                         "points at an unquantized Gemma checkpoint).")
+    p.set_defaults(bnb_4bit=None)
     p.add_argument("--lora", default=None, help="Path to trained IC-LoRA .safetensors (audio-only)")
     p.add_argument("--lora-rank", type=int, default=128, help="LoRA rank (must match training)")
     p.add_argument("--id-guidance-scale", type=float, default=3.0, help="Identity guidance scale (0=disabled)")
@@ -260,16 +292,16 @@ def parse_args():
                    help="Skip Perth audio watermarking on the output (default: watermark on).")
     p.add_argument("--sampler", choices=["euler", "heun"], default="euler",
                    help="Denoising loop. 'heun' = jkass_quality 2nd-order predictor-corrector (~2x model calls, cleaner audio).")
-    p.add_argument("--cfg-scale", type=float, default=None, help="CFG scale (auto: 1.0 distilled, 7.0 dev)")
-    p.add_argument("--stg-scale", type=float, default=None, help="STG scale (auto: 0.0 distilled, 1.0 dev)")
+    p.add_argument("--cfg-scale", type=float, default=None, help="CFG scale (auto: 2.5 distilled, 7.0 dev)")
+    p.add_argument("--stg-scale", type=float, default=None, help="STG scale (auto: 1.5 distilled, 1.0 dev)")
     p.add_argument("--stg-block", type=int, default=29, help="Block index for STG perturbation")
     p.add_argument("--rescale-scale", type=float, default=None,
                    help="Latent CFG std-rescale (default auto: cfg-aware schedule that prevents "
                         "output clipping at high cfg; pass any float in [0,1] to override).")
     p.add_argument("--modality-scale", type=float, default=None, help="Modality (auto: 1.0 distilled, 3.0 dev)")
     p.add_argument("--cfg-clamp", type=float, default=0.0, help="Clamp guided pred std to N * cond std (0=disabled)")
-    p.add_argument("--steps", type=int, default=None, help="Override steps (auto: distilled sigmas / 30 dev)")
-    p.add_argument("--fps", type=float, default=None, help="FPS (auto: 24.0 distilled, 25.0 dev)")
+    p.add_argument("--steps", type=int, default=None, help="Override steps (auto: 30)")
+    p.add_argument("--fps", type=float, default=None, help="FPS (auto: 25.0)")
     p.add_argument(
         "--negative-prompt",
         default=(
@@ -308,15 +340,51 @@ def main():
     from ltx_core.tools import AudioLatentTools
     from ltx_core.types import Audio, AudioLatentShape, LatentState, VideoPixelShape
     from ltx_pipelines.utils.blocks import AudioConditioner, AudioDecoder, PromptEncoder
-    from ltx_pipelines.utils.constants import DISTILLED_SIGMA_VALUES
     from ltx_pipelines.utils.denoisers import GuidedDenoiser, SimpleDenoiser
     from ltx_pipelines.utils.gpu_model import gpu_model
+    from ltx_pipelines.utils.helpers import (
+        clear_device_cache,
+        create_generator,
+        default_gemma_backend,
+        default_use_bnb_4bit,
+        dtype_name,
+        get_device,
+        resolve_dtype,
+        validate_bnb_4bit,
+    )
     from ltx_pipelines.utils.media_io import decode_audio_from_file
     from ltx_pipelines.utils.samplers import euler_denoising_loop, heun_denoising_loop
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = torch.bfloat16
+    device = get_device(args.device)
+    dtype = resolve_dtype(device, args.dtype)
+    if args.gemma_backend is None:
+        args.gemma_backend = default_gemma_backend(device)
+    if args.gemma_backend == "mlx":
+        if args.bnb_4bit:
+            raise ValueError("The MLX Gemma backend does not use bitsandbytes. Pass --no-bnb-4bit with --gemma-backend mlx.")
+        args.bnb_4bit = False
+    elif args.bnb_4bit is None:
+        args.bnb_4bit = default_use_bnb_4bit(device)
+    validate_bnb_4bit(device, args.bnb_4bit)
+    if not args.checkpoint or not args.full_checkpoint or not args.gemma_root:
+        from model_downloader import get_all_paths
+        paths = get_all_paths(
+            cache_dir=args.cache_dir,
+            quantized_gemma=args.bnb_4bit,
+            gemma_backend=args.gemma_backend,
+        )
+        args.checkpoint = args.checkpoint or paths["transformer"]
+        args.full_checkpoint = args.full_checkpoint or paths["audio_components"]
+        args.gemma_root = args.gemma_root or paths["gemma_root"]
     patchifier = AudioPatchifier(patch_size=1)
+
+    logging.info(
+        "Runtime: device=%s dtype=%s bnb_4bit=%s gemma_backend=%s",
+        device,
+        dtype_name(dtype),
+        args.bnb_4bit,
+        args.gemma_backend,
+    )
 
     # ---- Detect model type and set defaults ----
     model_type = detect_model_type(args.full_checkpoint)
@@ -325,17 +393,17 @@ def main():
     is_distilled = model_type == "distilled"
 
     if args.cfg_scale is None:
-        args.cfg_scale = 1.0 if is_distilled else 7.0
+        args.cfg_scale = 2.5 if is_distilled else 7.0
     if args.stg_scale is None:
-        args.stg_scale = 0.0 if is_distilled else 1.0
+        args.stg_scale = 1.5 if is_distilled else 1.0
     if args.rescale_scale is None:
         # Auto cfg-aware rescale: imported from inference_server to keep one source of truth.
         from inference_server import auto_rescale_for_cfg
-        args.rescale_scale = 0.0 if is_distilled else auto_rescale_for_cfg(args.cfg_scale)
+        args.rescale_scale = auto_rescale_for_cfg(args.cfg_scale)
     if args.modality_scale is None:
         args.modality_scale = 1.0 if is_distilled else 3.0
     if args.fps is None:
-        args.fps = 24.0 if is_distilled else 25.0
+        args.fps = 25.0
 
     logging.info(
         f"Params: cfg={args.cfg_scale}, stg={args.stg_scale}, rescale={args.rescale_scale}, "
@@ -401,7 +469,7 @@ def main():
         ac = AudioConditioner(checkpoint_path=args.full_checkpoint, dtype=dtype, device=device)
         ref_latent = ac(lambda enc: vae_encode_audio(voice, enc, None))
         del ac
-        torch.cuda.empty_cache()
+        clear_device_cache(device)
         logging.info(f"Reference latent: {ref_latent.shape}")
 
         # ---- Apply conditioning: append ref tokens to END ----
@@ -415,7 +483,7 @@ def main():
         logging.info("No voice reference — running raw base model")
 
     # ---- Apply noise ----
-    generator = torch.Generator(device=device).manual_seed(args.seed)
+    generator = create_generator(device, args.seed)
     noiser = GaussianNoiser(generator=generator)
     noised_state = noiser(state, noise_scale=1.0)
     logging.info("Applied Gaussian noise to state")
@@ -424,7 +492,8 @@ def main():
     use_cfg = args.cfg_scale > 1.0
     logging.info("Encoding prompt...")
     pe = PromptEncoder(checkpoint_path=args.full_checkpoint, gemma_root=args.gemma_root, dtype=dtype, device=device,
-                       use_bnb_4bit=args.bnb_4bit, warm=True)
+                       use_bnb_4bit=args.bnb_4bit, gemma_backend=args.gemma_backend,
+                       warm=device.type == "cuda", audio_only=True)
     prompts_to_encode = [args.prompt]
     if use_cfg:
         prompts_to_encode.append(args.negative_prompt)
@@ -432,8 +501,11 @@ def main():
     a_ctx = ctx[0].audio_encoding
     a_ctx_neg = ctx[1].audio_encoding if use_cfg else None
     del pe
-    torch.cuda.empty_cache()
+    clear_device_cache(device)
     logging.info(f"Prompt encoded: a_ctx={a_ctx.shape}" + (f", a_ctx_neg={a_ctx_neg.shape}" if a_ctx_neg is not None else ""))
+    ensure_tensor_finite("Prompt audio context", a_ctx)
+    if a_ctx_neg is not None:
+        ensure_tensor_finite("Negative prompt audio context", a_ctx_neg)
 
     # ---- Build audio-only model ----
     logging.info("Building audio-only model...")
@@ -551,17 +623,9 @@ def main():
     stepper = EulerDiffusionStep()
 
     # ---- Sigma schedule ----
-    if is_distilled:
-        if args.steps is not None and args.steps > 0:
-            sigmas = LTX2Scheduler().execute(steps=args.steps, latent=noised_state.latent).to(device)
-            logging.info(f"Distilled with custom {args.steps}-step schedule")
-        else:
-            sigmas = torch.tensor(DISTILLED_SIGMA_VALUES, dtype=torch.float32, device=device)
-            logging.info(f"Distilled {len(DISTILLED_SIGMA_VALUES) - 1}-step schedule")
-    else:
-        steps = args.steps if args.steps is not None and args.steps > 0 else 30
-        sigmas = LTX2Scheduler().execute(steps=steps, latent=noised_state.latent).to(device)
-        logging.info(f"Dev {steps}-step schedule")
+    steps = args.steps if args.steps is not None and args.steps > 0 else 30
+    sigmas = LTX2Scheduler().execute(steps=steps, latent=noised_state.latent).to(device)
+    logging.info(f"{model_type.capitalize()} {steps}-step schedule")
 
     # ---- Denoiser: use GuidedDenoiser if any guidance is active, SimpleDenoiser otherwise ----
     needs_guidance = args.cfg_scale > 1.0 or args.stg_scale > 0.0 or args.modality_scale > 1.0
@@ -607,7 +671,7 @@ def main():
         )
 
     del velocity_model, x0_model
-    torch.cuda.empty_cache()
+    clear_device_cache(device)
 
     # ---- Strip ref tokens and unpatchify ----
     logging.info("Stripping conditioning and unpatchifying...")
@@ -630,13 +694,14 @@ def main():
             t = (f - f0) / n
             patched[:, :, f, :] = (1.0 - t) * latent_in[:, :, f0, :] + t * latent_in[:, :, f1, :]
         latent_in = patched
+    ensure_tensor_finite("Latent before decode", latent_in)
 
     # ---- Decode audio ----
     logging.info("Decoding audio...")
     ad = AudioDecoder(checkpoint_path=args.full_checkpoint, dtype=dtype, device=device)
     decoded = ad(latent_in)
     del ad
-    torch.cuda.empty_cache()
+    clear_device_cache(device)
 
     wav = decoded.waveform
     if wav.dim() == 1:

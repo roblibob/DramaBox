@@ -504,5 +504,9 @@ def decode_audio(latent: torch.Tensor, audio_decoder: "AudioDecoder", vocoder: "
         Decoded audio with waveform and sampling rate.
     """
     decoded_audio = audio_decoder(latent)
+    if not torch.isfinite(decoded_audio).all():
+        raise RuntimeError("Audio decoder produced non-finite values.")
     waveform = vocoder(decoded_audio).squeeze(0).float()
+    if not torch.isfinite(waveform).all():
+        raise RuntimeError("Audio vocoder produced non-finite values.")
     return Audio(waveform=waveform, sampling_rate=vocoder.output_sampling_rate)

@@ -13,7 +13,10 @@ import os
 import re
 import sys
 import time
+import contextlib
+import io
 from pathlib import Path
+from typing import Callable
 
 import torch
 import torchaudio
@@ -43,6 +46,15 @@ from ltx_core.tools import AudioLatentTools
 from ltx_core.types import Audio, AudioLatentShape, VideoPixelShape
 from ltx_core.model.audio_vae import encode_audio as vae_encode_audio
 from ltx_pipelines.utils.blocks import AudioConditioner, AudioDecoder, PromptEncoder
+from ltx_pipelines.utils.helpers import (
+    create_generator,
+    default_gemma_backend,
+    default_use_bnb_4bit,
+    dtype_name,
+    get_device,
+    resolve_dtype,
+    validate_bnb_4bit,
+)
 from ltx_pipelines.utils.media_io import decode_audio_from_file
 from ltx_pipelines.utils.denoisers import GuidedDenoiser
 from ltx_pipelines.utils.samplers import euler_denoising_loop
@@ -50,6 +62,13 @@ from safetensors import safe_open
 
 
 DEFAULT_NEG = "worst quality, inconsistent, robotic, distorted, noise, static, muffled, unclear, unnatural, monotone"
+ProgressCallback = Callable[[dict[str, object]], None]
+
+
+def _emit_progress(callback: ProgressCallback | None, stage: str, **payload) -> None:
+    if callback is None:
+        return
+    callback({"stage": stage, **payload})
 
 
 def estimate_duration(prompt, multiplier=1.1):
@@ -90,19 +109,35 @@ def auto_rescale_for_cfg(cfg: float) -> float:
 
 class TTSServer:
     def __init__(self, checkpoint=None, full_checkpoint=None, gemma_root=None,
-                 device="cuda", dtype="bf16", compile_model=True, bnb_4bit=True):
-        MODELS = APP_DIR / "models"
-        self.checkpoint = checkpoint or str(MODELS / "ltx-2.3-22b-dev-audio-only-v13-merged.safetensors")
-        self.full_checkpoint = full_checkpoint or os.environ.get(
-            "LTX_FULL_CHECKPOINT", "/mnt/persistent0/manmay/models/ltx23/ltx-2.3-22b-dev.safetensors")
-        if gemma_root is None and not os.environ.get("GEMMA_DIR"):
-            from model_downloader import get_gemma_path
-            gemma_root = get_gemma_path()
-        self.gemma_root = gemma_root or os.environ["GEMMA_DIR"]
-        self.device = torch.device(device)
-        self.dtype = torch.float16 if dtype == "fp16" else torch.bfloat16
-        self.compile_model = compile_model
-        self.bnb_4bit = bnb_4bit
+                 device="auto", dtype="auto", compile_model=None, bnb_4bit=None,
+                 cache_dir=None, gemma_backend=None):
+        self.device = get_device(device)
+        self.dtype = resolve_dtype(self.device, dtype)
+        self.gemma_backend = default_gemma_backend(self.device) if gemma_backend is None else gemma_backend
+        if self.gemma_backend == "mlx":
+            if bnb_4bit:
+                raise ValueError("The MLX Gemma backend does not use bitsandbytes. Pass bnb_4bit=False.")
+            self.bnb_4bit = False
+        else:
+            self.bnb_4bit = default_use_bnb_4bit(self.device) if bnb_4bit is None else bnb_4bit
+        validate_bnb_4bit(self.device, self.bnb_4bit)
+        if checkpoint is None or full_checkpoint is None or gemma_root is None:
+            from model_downloader import get_all_paths
+            paths = get_all_paths(
+                cache_dir=cache_dir,
+                quantized_gemma=self.bnb_4bit,
+                gemma_backend=self.gemma_backend,
+            )
+            checkpoint = checkpoint or paths["transformer"]
+            full_checkpoint = full_checkpoint or paths["audio_components"]
+            gemma_root = gemma_root or paths["gemma_root"]
+        self.checkpoint = checkpoint
+        self.full_checkpoint = full_checkpoint
+        self.gemma_root = gemma_root
+        self.compile_model = (self.device.type == "cuda") if compile_model is None else compile_model
+        if self.compile_model and self.device.type != "cuda":
+            logging.info("Disabling torch.compile on %s; this path is only enabled for CUDA.", self.device.type)
+            self.compile_model = False
         self.patchifier = AudioPatchifier(patch_size=1)
 
         # Cached models
@@ -111,7 +146,14 @@ class TTSServer:
         self._audio_conditioner = None
         self._audio_decoder = None
 
-        logging.info(f"TTSServer loading on {device}...")
+        logging.info(
+            "TTSServer loading on %s (dtype=%s, bnb_4bit=%s, gemma_backend=%s, compile=%s)...",
+            self.device,
+            dtype_name(self.dtype),
+            self.bnb_4bit,
+            self.gemma_backend,
+            self.compile_model,
+        )
         t0 = time.time()
         self._load_all()
         logging.info(f"All models loaded in {time.time()-t0:.1f}s — ready for requests")
@@ -125,6 +167,7 @@ class TTSServer:
             dtype=self.dtype, device=self.device,
             warm=True,
             use_bnb_4bit=self.bnb_4bit,
+            gemma_backend=self.gemma_backend,
             audio_only=True,
         )
         logging.info(f"  PromptEncoder (warm): {time.time()-t0:.1f}s")
@@ -206,7 +249,8 @@ class TTSServer:
     @torch.inference_mode()
     def generate(self, prompt, voice_ref=None, cfg_scale=2.5, stg_scale=1.5,
                  duration_multiplier=1.1, seed=42, ref_duration=10.0,
-                 rescale_scale="auto", gen_duration: float = 0.0):
+                 rescale_scale="auto", gen_duration: float = 0.0,
+                 progress_callback: ProgressCallback | None = None):
         """Generate audio. Returns (waveform_path, duration_seconds).
 
         rescale_scale: latent-side CFG std-rescale that prevents clipping at
@@ -216,12 +260,14 @@ class TTSServer:
             from prompt + duration_multiplier; >0 overrides everything else.
         """
         t_total = time.time()
+        _emit_progress(progress_callback, "start", message="Preparing generation")
 
         # Duration + target shape — explicit gen_duration wins over the estimator.
         if gen_duration and gen_duration > 0:
             gen_dur = float(gen_duration)
         else:
             gen_dur = estimate_duration(prompt, duration_multiplier)
+        _emit_progress(progress_callback, "duration", message=f"Target duration {gen_dur:.1f}s")
         fps = 25.0
         n_frames = int(round(gen_dur * fps)) + 1
         n_frames = ((n_frames - 1 + 4) // 8) * 8 + 1
@@ -234,6 +280,7 @@ class TTSServer:
 
         # Voice ref conditioning
         if voice_ref and os.path.exists(voice_ref):
+            _emit_progress(progress_callback, "voice_ref", message="Encoding voice reference")
             t0 = time.time()
             voice = decode_audio_from_file(voice_ref, self.device, 0.0, ref_duration)
             w = voice.waveform
@@ -257,11 +304,13 @@ class TTSServer:
             logging.info(f"Voice ref: {time.time()-t0:.2f}s")
 
         # Noise
-        gen = torch.Generator(device=self.device).manual_seed(seed)
+        _emit_progress(progress_callback, "noise", message="Preparing latent noise")
+        gen = create_generator(self.device, seed)
         noiser = GaussianNoiser(generator=gen)
         state = noiser(state, noise_scale=1.0)
 
         # Prompt encode
+        _emit_progress(progress_callback, "prompt", message="Encoding prompt")
         t0 = time.time()
         prompts = [prompt, DEFAULT_NEG] if cfg_scale > 1.0 else [prompt]
         ctx = self._prompt_encoder(prompts, streaming_prefetch_count=None)
@@ -287,6 +336,7 @@ class TTSServer:
 
         # Sigmas
         sigmas = LTX2Scheduler().execute(steps=30, latent=state.latent).to(self.device)
+        _emit_progress(progress_callback, "denoise_start", message="Running denoising loop", completed=0, total=len(sigmas) - 1)
 
         # Denoise
         t0 = time.time()
@@ -294,10 +344,19 @@ class TTSServer:
         _, audio_state = euler_denoising_loop(
             sigmas=sigmas, video_state=None, audio_state=state,
             stepper=EulerDiffusionStep(), transformer=x0, denoiser=denoiser,
+            progress_callback=lambda completed, total: _emit_progress(
+                progress_callback,
+                "denoise_step",
+                message="Running denoising loop",
+                completed=completed,
+                total=total,
+            ),
+            show_progress=progress_callback is None,
         )
         logging.info(f"Denoise (30 steps): {time.time()-t0:.2f}s")
 
         # Strip + unpatchify + decode
+        _emit_progress(progress_callback, "postprocess", message="Preparing decoded latent")
         audio_state = audio_tools.clear_conditioning(audio_state)
         audio_state = audio_tools.unpatchify(audio_state)
 
@@ -322,22 +381,26 @@ class TTSServer:
             latent = patched
 
         t0 = time.time()
+        _emit_progress(progress_callback, "decode", message="Decoding waveform")
         decoded = self._audio_decoder(latent)
         logging.info(f"Decode: {time.time()-t0:.2f}s")
 
         total = time.time() - t_total
         dur = decoded.waveform.shape[-1] / decoded.sampling_rate
         logging.info(f"Total: {total:.2f}s for {dur:.1f}s audio")
+        _emit_progress(progress_callback, "complete", message="Generation complete", total_time=total, output_duration=dur)
         return decoded.waveform, decoded.sampling_rate
 
-    def generate_to_file(self, prompt, output, watermark: bool = True, **kwargs):
-        waveform, sr = self.generate(prompt, **kwargs)
+    def generate_to_file(self, prompt, output, watermark: bool = True, progress_callback: ProgressCallback | None = None, **kwargs):
+        waveform, sr = self.generate(prompt, progress_callback=progress_callback, **kwargs)
         wav_cpu = waveform.cpu().float()
+        os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
         if watermark:
             try:
                 import numpy as np, perth
                 if not hasattr(self, "_perth"):
-                    self._perth = perth.PerthImplicitWatermarker()
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self._perth = perth.PerthImplicitWatermarker()
                 mono = wav_cpu.mean(dim=0).numpy() if wav_cpu.shape[0] > 1 else wav_cpu[0].numpy()
                 mono_wm = self._perth.apply_watermark(mono, sample_rate=sr)
                 mono_wm_t = torch.from_numpy(np.asarray(mono_wm, dtype=np.float32)).unsqueeze(0)
@@ -346,35 +409,37 @@ class TTSServer:
                 logging.warning(f"Perth watermark skipped ({e})")
         torchaudio.save(output, wav_cpu, sr)
         logging.info(f"Saved: {output}")
+        _emit_progress(progress_callback, "saved", message="Saved output file", output=output)
         return output
 
 
 if __name__ == "__main__":
     import argparse
     p = argparse.ArgumentParser()
-    p.add_argument("--device", default="cuda")
-    p.add_argument("--dtype", default="fp16", choices=["fp16", "bf16"])
+    p.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
+    p.add_argument("--dtype", default="auto", choices=["auto", "fp16", "bf16", "fp32"])
+    p.add_argument("--cache-dir", default=None)
+    p.add_argument("--gemma-backend", default=None, choices=["auto", "torch", "mlx"])
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--output", default="output/server_output.wav")
+    p.add_argument("--voice-sample", default=None)
     p.add_argument("--no-compile", action="store_true")
-    p.add_argument("--no-bnb-4bit", action="store_true",
-                   help="Disable bitsandbytes 4-bit path (default: on, since the default "
-                        "unsloth Gemma checkpoint is pre-quantized).")
+    p.add_argument("--bnb-4bit", dest="bnb_4bit", action="store_true")
+    p.add_argument("--no-bnb-4bit", dest="bnb_4bit", action="store_false")
+    p.set_defaults(bnb_4bit=None)
     args = p.parse_args()
 
-    server = TTSServer(device=args.device, dtype=args.dtype, compile_model=not args.no_compile,
-                       bnb_4bit=not args.no_bnb_4bit)
-
-    # First call - includes any warmup
-    logging.info("=== First request ===")
-    server.generate_to_file(
-        prompt='A woman speaks clearly, "The weather today will be sunny."',
-        output="/tmp/warm_test1.wav",
-        voice_ref="/mnt/persistent0/manmay/expressive/female_radio_nikole/female_radio_nikole.wav",
+    server = TTSServer(
+        device=args.device,
+        dtype=args.dtype,
+        compile_model=not args.no_compile,
+        bnb_4bit=args.bnb_4bit,
+        cache_dir=args.cache_dir,
+        gemma_backend=args.gemma_backend,
     )
 
-    # Second call - should be much faster (models already warm)
-    logging.info("\n=== Second request (warm) ===")
     server.generate_to_file(
-        prompt='A man speaks excitedly, "This is amazing, I cannot believe it!"',
-        output="/tmp/warm_test2.wav",
-        voice_ref="/mnt/persistent0/manmay/expressive/male_arnie/male_arnie.mp3",
+        prompt=args.prompt,
+        output=args.output,
+        voice_ref=args.voice_sample,
     )

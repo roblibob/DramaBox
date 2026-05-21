@@ -4,7 +4,7 @@ from typing import TypeVar
 
 import torch
 
-from ltx_pipelines.utils.helpers import cleanup_memory
+from ltx_pipelines.utils.helpers import cleanup_memory, synchronize_device
 
 _M = TypeVar("_M", bound=torch.nn.Module)
 
@@ -23,8 +23,19 @@ def gpu_model(model: _M) -> Iterator[_M]:
     try:
         yield model
     finally:
-        torch.cuda.synchronize()
+        release = getattr(model, "release", None)
+        if callable(release):
+            release()
+        cleanup_device = next(
+            (
+                tensor.device
+                for tensor in list(model.parameters()) + list(model.buffers())
+                if not tensor.is_meta
+            ),
+            None,
+        )
+        synchronize_device(cleanup_device)
         # .to("meta") releases storage for all parameters/buffers regardless
         # of their original device (CUDA or CPU).
         model.to("meta")
-        cleanup_memory()
+        cleanup_memory(cleanup_device)

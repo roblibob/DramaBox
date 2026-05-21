@@ -43,10 +43,19 @@ class LTXVGemmaTokenizer:
             {'gemma': [(1234, 1), (5678, 1), (2, 0), ...]}
         """
         text = text.strip()
+        unpadded = self.tokenizer(
+            text,
+            padding=False,
+            max_length=self.max_length,
+            truncation=True,
+            return_tensors="pt",
+        )
+        sequence_length = int(unpadded.input_ids.shape[1])
+        padded_length = min(self.max_length, max(128, ((sequence_length + 127) // 128) * 128))
         encoded = self.tokenizer(
             text,
             padding="max_length",
-            max_length=self.max_length,
+            max_length=padded_length,
             truncation=True,
             return_tensors="pt",
         )

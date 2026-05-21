@@ -216,26 +216,23 @@ def load_text_encoder(
     # Standard loading path
     from ltx_core.loader.single_gpu_model_builder import SingleGPUModelBuilder
     from ltx_core.text_encoders.gemma import (
-        GEMMA_LLM_KEY_OPS,
-        GEMMA_MODEL_OPS,
-        GemmaTextEncoderConfigurator,
-        module_ops_from_gemma_root,
+        is_mlx_gemma_root,
+        load_mlx_gemma_text_encoder,
+        load_torch_gemma_text_encoder,
     )
-    from ltx_core.utils import find_matching_file
 
     torch_device = _to_torch_device(device)
 
-    gemma_model_folder = find_matching_file(str(gemma_model_path), "model*.safetensors").parent
-    gemma_weight_paths = [str(p) for p in gemma_model_folder.rglob("*.safetensors")]
+    if is_mlx_gemma_root(str(gemma_model_path)):
+        if torch_device.type not in {"mps", "cpu"}:
+            raise RuntimeError("MLX Gemma checkpoints are only supported on Apple Silicon hosts.")
+        return load_mlx_gemma_text_encoder(str(gemma_model_path))
 
-    text_encoder = SingleGPUModelBuilder(
-        model_path=tuple(gemma_weight_paths),
-        model_class_configurator=GemmaTextEncoderConfigurator,
-        model_sd_ops=GEMMA_LLM_KEY_OPS,
-        module_ops=(GEMMA_MODEL_OPS, *module_ops_from_gemma_root(str(gemma_model_path))),
-    ).build(device=torch_device, dtype=dtype)
-
-    return text_encoder
+    return load_torch_gemma_text_encoder(
+        str(gemma_model_path),
+        device=torch_device,
+        dtype=dtype,
+    )
 
 
 def load_embeddings_processor(

@@ -61,6 +61,76 @@ python src/inference.py \
   --cfg-scale 2.5 --stg-scale 1.5
 ```
 
+### Apple Silicon local setup
+
+DramaBox now supports a **local Apple Silicon path** for CLI-first use.
+
+```bash
+./scripts/setup_local.sh
+source .venv/bin/activate
+
+python src/inference.py \
+  --prompt 'A woman speaks warmly, "Hello, how are you today?"' \
+  --output output.wav
+```
+
+Notes:
+
+- `--device auto` is the default and prefers **MPS** on Apple Silicon.
+- `--dtype auto` defaults to **fp16 on MPS**, **bf16 on CUDA**, and **fp32 on CPU**.
+- The CLI now auto-downloads the DramaBox checkpoints and a matching Gemma checkpoint into the Hugging Face cache on first run.
+- On Apple Silicon, the default path now uses the **MLX Gemma backend** with [`mlx-community/gemma-3-12b-it-qat-4bit`](https://huggingface.co/mlx-community/gemma-3-12b-it-qat-4bit).
+- On Apple Silicon, the default local path runs the **Gemma text encoder through MLX**, the **embeddings processor on MPS in fp32**, the **denoising transformer on MPS**, and the **audio decode stage on MPS in fp32** so the warm path can keep everything on GPU.
+- The older **full-precision `unsloth/gemma-3-12b-it` torch path** is still available with `--gemma-backend torch --no-bnb-4bit`.
+- Plain-text prompts are padded to the next **128-token bucket** instead of always expanding to 1024 tokens; for the full-precision path this stays numerically aligned with the old fixed-1024 behavior while using less memory.
+- The experimental Apple Silicon **4-bit Gemma-on-MPS** path was investigated but is currently disabled because it preserves speech acoustics while destroying prompt semantics, producing gibberish speech.
+- If 4-bit Gemma loading is unstable on your machine, fall back to a full-precision Gemma checkpoint:
+
+```bash
+python src/inference.py \
+  --device mps \
+  --dtype fp16 \
+  --no-bnb-4bit \
+  --gemma-root /path/to/unsloth/gemma-3-12b-it \
+  --prompt 'A woman speaks warmly, "Hello, how are you today?"' \
+  --output output.wav
+```
+
+Passing `--bnb-4bit` on Apple Silicon is currently not supported; use `--no-bnb-4bit` with the full-precision Gemma checkpoint.
+
+The Apple default already uses MLX. To force it explicitly:
+
+```bash
+python src/inference.py \
+  --device mps \
+  --dtype fp16 \
+  --gemma-backend mlx \
+  --no-bnb-4bit \
+  --prompt 'A woman speaks warmly, "Hello, how are you today?"' \
+  --output output.wav
+```
+
+You can also set `DRAMABOX_GEMMA_BACKEND=mlx` for `app.py` or `src/inference_server.py`. To force the older torch path, set `DRAMABOX_GEMMA_BACKEND=torch`.
+
+### Interactive local session
+
+Warm everything once, then use a full-screen terminal chat UI with a fixed bottom input box:
+
+```bash
+source .venv/bin/activate
+python src/interactive.py
+```
+
+On Apple Silicon this uses the default MLX + MPS path, keeps the models warm, routes worker logs/warnings into the transcript area instead of breaking the footer, shows live stage/denoising progress in a fixed progress panel above the chat box, saves clips under `output/interactive/`, and plays them automatically with `afplay`.
+
+Useful commands inside the session:
+
+- `/show` — display current settings
+- `/voice /path/to/reference.wav` — set a reusable voice reference
+- `/voice clear` — clear the voice reference
+- `/replay` — replay the last generated clip
+- `/quit` — exit
+
 ### Gradio app
 
 ```bash
@@ -73,7 +143,7 @@ CUDA_VISIBLE_DEVICES=4 python app.py
 |---|---|---|
 | `cfg-scale` | 2.5 | Lower = more natural, higher = more text-faithful |
 | `stg-scale` | 1.5 | Skip-token guidance |
-| `rescale` | 0 | No rescaling |
+| `rescale` | auto | CFG-aware latent std-rescale |
 | `modality` | 1 | No modality guidance |
 | `duration-multiplier` | 1.1 | 10% breathing room on auto-estimated length |
 | `steps` | 30 | Euler flow matching |
@@ -162,7 +232,7 @@ python src/preprocess.py \
   --audio-dir /path/to/wavs \
   --output-dir /path/to/preprocessed/ \
   --checkpoint /path/to/dramabox-audio-components.safetensors \
-  --gemma-root /path/to/gemma-3-12b-it-bnb-4bit/ \
+  --gemma-root /path/to/gemma-checkpoint/ \
   --max-duration 20.0 --min-duration 2.0
 ```
 

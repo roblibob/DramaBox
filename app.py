@@ -18,11 +18,15 @@ import spaces
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 from inference_server import TTSServer  # noqa: E402
 from model_downloader import get_all_paths  # noqa: E402
+from ltx_pipelines.utils.helpers import default_gemma_backend, default_use_bnb_4bit, get_device  # noqa: E402
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.info("Fetching DramaBox checkpoints from HuggingFace (cached after first run)...")
-PATHS = get_all_paths()
+APP_DEVICE = get_device(os.environ.get("LTX_DEVICE", "auto"))
+APP_GEMMA_BACKEND = os.environ.get("DRAMABOX_GEMMA_BACKEND") or default_gemma_backend(APP_DEVICE)
+APP_BNB_4BIT = False if APP_GEMMA_BACKEND == "mlx" else default_use_bnb_4bit(APP_DEVICE)
+PATHS = get_all_paths(quantized_gemma=APP_BNB_4BIT, gemma_backend=APP_GEMMA_BACKEND)
 
 # Module-level warm load (same pattern as IndexTTS-2-Demo on ZeroGPU). The
 # `spaces` package patches torch so that .to("cuda") at import time pins the
@@ -33,10 +37,11 @@ tts = TTSServer(
     checkpoint=PATHS["transformer"],
     full_checkpoint=PATHS["audio_components"],
     gemma_root=PATHS["gemma_root"],
-    device="cuda",
-    dtype=os.environ.get("LTX_DTYPE", "bf16"),
-    compile_model=False,                  # torch.compile breaks under ZeroGPU's brief GPU windows
-    bnb_4bit=True,                        # unsloth Gemma is pre-quantized
+    device=APP_DEVICE,
+    dtype=os.environ.get("LTX_DTYPE", "auto"),
+    compile_model=False,                  # torch.compile remains disabled for the local/demo app
+    bnb_4bit=APP_BNB_4BIT,
+    gemma_backend=APP_GEMMA_BACKEND,
 )
 logging.info("TTSServer ready.")
 

@@ -23,13 +23,11 @@ MODEL_DIR = REPO_DIR
 sys.path.insert(0, os.path.join(REPO_DIR, "ltx2"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from model_downloader import get_gemma_path
+
 DEV_FULL_CKPT = os.environ.get(
     "LTX_FULL_CHECKPOINT",
     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ltx-2.3-22b-dev.safetensors"),
-)
-GEMMA_ROOT = os.environ.get(
-    "GEMMA_ROOT",
-    os.path.expanduser("~/.cache/dramabox/gemma-3-12b-it-bnb-4bit"),
 )
 
 
@@ -40,7 +38,7 @@ def parse_args():
     p.add_argument("--lora", default=None)
     p.add_argument("--lora-rank", type=int, default=128)
     p.add_argument("--full-checkpoint", default=DEV_FULL_CKPT)
-    p.add_argument("--gemma-root", default=GEMMA_ROOT)
+    p.add_argument("--gemma-root", default=os.environ.get("GEMMA_ROOT"))
     p.add_argument("--cfg-scale", type=float, default=2.5)
     p.add_argument("--stg-scale", type=float, default=1.5)
     p.add_argument("--rescale-scale", type=float, default=0.0)
@@ -56,7 +54,13 @@ def parse_args():
         "worst quality, inconsistent, robotic, distorted, noise, static, "
         "muffled, unclear, unnatural, monotone"
     ))
-    return p.parse_args()
+    args = p.parse_args()
+    if args.gemma_root is None:
+        backend = os.environ.get("DRAMABOX_GEMMA_BACKEND")
+        if backend is None and sys.platform == "darwin":
+            backend = "mlx"
+        args.gemma_root = get_gemma_path(gemma_backend=backend or "auto")
+    return args
 
 
 def estimate_speech_duration(prompt: str, speed: float = 1.0) -> float:
